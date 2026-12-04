@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (Release)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build --output-on-failure -V
+
+      - name: ASan + UBSan
+        run: |
+          cmake -B build-asan -DCMAKE_CXX_FLAGS="-O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-asan -j
+          ctest --test-dir build-asan --output-on-failure -V
+
+      - name: TSan
+        run: |
+          cmake -B build-tsan -DCMAKE_CXX_FLAGS="-O2 -g -fsanitize=thread -fno-omit-frame-pointer"
+          cmake --build build-tsan -j
+          ctest --test-dir build-tsan --output-on-failure -V
+
+      - name: Verify CMake Install & find_package
+        run: |
+          cmake --install build --prefix /tmp/flatlog-install
+          mkdir -p /tmp/flatlog-consumer
+          cat << 'EOF' > /tmp/flatlog-consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.14)
+          project(flatlog_consumer LANGUAGES CXX)
+          find_package(flatlog CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE flatlog::flatlog)
+          EOF
+          cat << 'EOF' > /tmp/flatlog-consumer/main.cpp
+          #include "flatlog/ring_buffer.hpp"
+          #include "flatlog/shm_region.hpp"
+          #include "flatlog/decoder.hpp"
+          int main() { return flatlog::frame_size(16) == 32 ? 0 : 1; }
+          EOF
+          cmake -B /tmp/flatlog-consumer/build -S /tmp/flatlog-consumer -DCMAKE_PREFIX_PATH=/tmp/flatlog-install
+          cmake --build /tmp/flatlog-consumer/build
+          /tmp/flatlog-consumer/build/consumer
