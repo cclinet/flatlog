@@ -27,6 +27,22 @@ namespace flatlog {
 #endif
 }
 
+// Serialized hardware timestamp read (cold-path calibration only; prevents OoO skew)
+[[nodiscard]] inline uint64_t rdtsc_serialized() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+  _mm_lfence();
+  const uint64_t val = __rdtsc();
+  _mm_lfence();
+  return val;
+#elif defined(__aarch64__)
+  uint64_t val;
+  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val) : : "memory");
+  return val;
+#else
+  return rdtsc();
+#endif
+}
+
 // Wall-clock time in nanoseconds (startup calibration only; never call on hot path)
 [[nodiscard]] inline uint64_t wall_time_ns() noexcept {
   timespec ts{};
@@ -52,12 +68,12 @@ struct TscCalibration {
 [[nodiscard]] inline TscCalibration
 calibrate_tsc(uint32_t sample_ms = 20) noexcept {
   const uint64_t t0_mono = mono_time_ns();
-  const uint64_t c0 = rdtsc();
+  const uint64_t c0 = rdtsc_serialized();
 
   std::this_thread::sleep_for(std::chrono::milliseconds(sample_ms));
 
   const uint64_t t1_mono = mono_time_ns();
-  const uint64_t c1 = rdtsc();
+  const uint64_t c1 = rdtsc_serialized();
   const uint64_t wall = wall_time_ns();
 
   const double elapsed_ns = static_cast<double>(t1_mono - t0_mono);

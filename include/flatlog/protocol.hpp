@@ -39,20 +39,20 @@ static_assert(std::is_trivially_copyable_v<RecordHeader>,
 
 // 4KB shared memory control header (occupies Page 0; ring buffer data starts at Page 1)
 struct alignas(kShmHeaderSize) ShmHeader {
-  // --- Static metadata (written once at initialization) ---
-  uint64_t magic;
-  uint32_t version;
-  uint32_t producer_pid; // Producer PID for crash detection by flatlogd
-  uint64_t producer_tid; // Producer thread TID
-  uint64_t capacity;     // Data buffer capacity in bytes (power of 2, >= 4096)
-  uint64_t tsc_base;     // Startup calibration anchor: RDTSC value
-  uint64_t wall_ns_base; // Startup calibration anchor: CLOCK_REALTIME in nanoseconds
-  double tsc_ghz;        // Calibrated TSC frequency in GHz
+  // --- Static metadata (written once at initialization; magic published last via release) ---
+  std::atomic<uint64_t> magic{0};
+  uint32_t version{0};
+  uint32_t producer_pid{0}; // Producer PID for crash detection by flatlogd
+  uint64_t producer_tid{0}; // Producer thread TID
+  uint64_t capacity{0};     // Data buffer capacity in bytes (power of 2, >= 4096)
+  uint64_t tsc_base{0};     // Startup calibration anchor: RDTSC value
+  uint64_t wall_ns_base{0}; // Startup calibration anchor: CLOCK_REALTIME in nanoseconds
+  double tsc_ghz{0.0};      // Calibrated TSC frequency in GHz
 
   // --- Producer-exclusive cache line (prevents false sharing) ---
   alignas(kCacheLineSize) std::atomic<uint64_t> write_bytes{0};
   uint64_t cached_read_bytes{0};
-  uint64_t dropped_count{0};
+  std::atomic<uint64_t> dropped_count{0};
 
   // --- Consumer-exclusive cache line (prevents false sharing) ---
   alignas(kCacheLineSize) std::atomic<uint64_t> read_bytes{0};

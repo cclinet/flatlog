@@ -48,6 +48,15 @@ int main() {
     // Confirm producer process is dead
     assert(kill(pid, 0) == -1 && errno == ESRCH);
 
+    // Confirm O_EXCL prevents accidentally overwriting an un-drained SHM region
+    bool threw_on_duplicate = false;
+    try {
+        (void)ShmRegion::create(shm_name, kCapacity);
+    } catch (const std::runtime_error&) {
+        threw_on_duplicate = true;
+    }
+    assert(threw_on_duplicate);
+
     // Attach to orphaned shared memory and drain all remaining records
     auto region = ShmRegion::open_existing(shm_name);
     auto cons   = region.make_consumer();
@@ -58,7 +67,7 @@ int main() {
 
     while (cons.try_read(view)) {
         assert(view.header->type_id == 1);
-        const auto& ev = view.as_pod<OrderEvent>();
+        const auto ev = view.read_pod<OrderEvent>();
         assert(ev.order_id == read_cnt);
         assert(ev.price == static_cast<int64_t>(10000 + read_cnt));
         assert(ev.qty == 10);

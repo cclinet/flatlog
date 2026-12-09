@@ -21,9 +21,9 @@ struct HeapRingFixture {
   std::vector<std::byte> buffer;
 
   explicit HeapRingFixture(size_t capacity) : buffer(capacity) {
-    header.magic = kShmMagic;
     header.version = kProtocolVersion;
     header.capacity = capacity;
+    header.magic.store(kShmMagic, std::memory_order_release);
   }
 };
 
@@ -69,6 +69,9 @@ void test_wrap_around_exact_boundary() {
   assert(view.header->tsc == 85);
   const auto &got = view.as_pod<TestOrder>();
   assert(got.order_id == 999 && got.price == 10050 && got.qty == 10);
+  const auto got_copy = view.read_pod<TestOrder>();
+  assert(got_copy.order_id == 999 && got_copy.price == 10050 &&
+         got_copy.qty == 10);
   cons.consume();
 
   assert(!cons.try_read(view)); // Queue is empty

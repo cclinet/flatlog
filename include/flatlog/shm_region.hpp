@@ -70,7 +70,8 @@ public:
     }
 
     const size_t total_size = kShmHeaderSize + data_capacity;
-    const int fd = shm_open(name.c_str(), O_CREAT | O_RDWR, 0660);
+    // Use O_EXCL to avoid silently overwriting an un-drained crash-recovery SHM region
+    const int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0660);
     if (fd < 0) {
       throw std::runtime_error("shm_open(create) failed: " +
                                std::string(std::strerror(errno)));
@@ -110,7 +111,6 @@ public:
 
     const auto cal = calibrate_tsc();
     auto *hdr = new (addr) ShmHeader{};
-    hdr->magic = kShmMagic;
     hdr->version = kProtocolVersion;
     hdr->producer_pid = static_cast<uint32_t>(getpid());
     hdr->producer_tid = current_tid();
@@ -118,6 +118,8 @@ public:
     hdr->tsc_base = cal.tsc_base;
     hdr->wall_ns_base = cal.wall_ns_base;
     hdr->tsc_ghz = cal.tsc_ghz;
+    // Publish magic last with release semantics so open_existing() never observes partially initialized metadata
+    hdr->magic.store(kShmMagic, std::memory_order_release);
 
     return ShmRegion(std::move(name), addr, total_size);
   }
@@ -147,9 +149,17 @@ public:
     }
 
     auto *hdr = static_cast<ShmHeader *>(addr);
-    if (hdr->magic != kShmMagic || hdr->version != kProtocolVersion) {
+    if (hdr->magic.load(std::memory_order_acquire) != kShmMagic ||
+        hdr->version != kProtocolVersion) {
       munmap(addr, total_size);
       throw std::runtime_error("shm header magic or version mismatch");
+    }
+
+    if (!is_power_of_two(hdr->capacity) || hdr->capacity < kShmHeaderSize ||
+        total_size != kShmHeaderSize + hdr->capacity ||
+        !(hdr->tsc_ghz > 0.0)) {
+      munmap(addr, total_size);
+      throw std::runtime_error("shm header capacity or tsc_ghz invalid");
     }
 
     return ShmRegion(std::move(name), addr, total_size);

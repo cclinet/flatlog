@@ -19,10 +19,21 @@ struct RecordView {
   const std::byte *payload{nullptr};
 
   template <typename T>
-    requires std::is_trivially_copyable_v<T>
+    requires(std::is_trivially_copyable_v<T> && alignof(T) <= kRecordAlign)
   [[nodiscard]] const T &as_pod() const noexcept {
     assert(header != nullptr && header->payload_len == sizeof(T));
     return *reinterpret_cast<const T *>(payload);
+  }
+
+  // Strict-aliasing-safe value read via std::memcpy (zero overhead under -O2/-O3)
+  template <typename T>
+    requires(std::is_trivially_copyable_v<T> &&
+             std::is_default_constructible_v<T>)
+  [[nodiscard]] T read_pod() const noexcept {
+    assert(header != nullptr && header->payload_len == sizeof(T));
+    T val{};
+    std::memcpy(&val, payload, sizeof(T));
+    return val;
   }
 
   [[nodiscard]] std::span<const std::byte> as_bytes() const noexcept {
@@ -48,7 +59,7 @@ public:
     const uint64_t cap = header_->capacity;
 
     if (total_len > cap) [[unlikely]] {
-      ++header_->dropped_count;
+      increment_dropped();
       return nullptr;
     }
 
@@ -64,7 +75,7 @@ public:
       header_->cached_read_bytes =
           header_->read_bytes.load(std::memory_order_acquire);
       if (cap - (w - header_->cached_read_bytes) < needed) [[unlikely]] {
-        ++header_->dropped_count;
+        increment_dropped();
         return nullptr; // Confirmed full; abort without writing a partial sentinel
       }
     }
@@ -100,7 +111,7 @@ public:
 
   // Convenience API 1: copy a POD struct into the ring buffer
   template <typename T>
-    requires std::is_trivially_copyable_v<T>
+    requires(std::is_trivially_copyable_v<T> && alignof(T) <= kRecordAlign)
   bool write_pod(uint16_t type_id, const T &data, uint64_t tsc) noexcept {
     void *ptr = reserve(static_cast<uint32_t>(sizeof(T)), type_id, tsc);
     if (!ptr) [[unlikely]]
@@ -112,7 +123,7 @@ public:
 
   // Convenience API 2: construct a POD struct in-place in shared memory, avoiding stack temporaries
   template <typename T, typename... Args>
-    requires std::is_trivially_copyable_v<T>
+    requires(std::is_trivially_copyable_v<T> && alignof(T) <= kRecordAlign)
   bool emplace_pod(uint16_t type_id, uint64_t tsc, Args &&...args) noexcept {
     void *ptr = reserve(static_cast<uint32_t>(sizeof(T)), type_id, tsc);
     if (!ptr) [[unlikely]]
@@ -138,10 +149,14 @@ public:
   }
 
   [[nodiscard]] uint64_t dropped_count() const noexcept {
-    return header_->dropped_count;
+    return header_->dropped_count.load(std::memory_order_relaxed);
   }
 
 private:
+  void increment_dropped() noexcept {
+    const uint64_t cur = header_->dropped_count.load(std::memory_order_relaxed);
+    header_->dropped_count.store(cur + 1, std::memory_order_relaxed);
+  }
   ShmHeader *header_;
   std::byte *buf_;
   uint64_t mask_;
