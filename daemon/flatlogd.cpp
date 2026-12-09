@@ -1,5 +1,5 @@
+#include "flatlog/channel.hpp"
 #include "flatlog/protocol.hpp"
-#include "flatlog/shm_region.hpp"
 #include "flatlog/tsc_clock.hpp"
 
 #include <atomic>
@@ -8,12 +8,12 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
-#include <memory>
 #include <string>
+#include <sys/stat.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
@@ -37,10 +37,9 @@ public:
                               size_t buf_cap = 256 * 1024)
       : buf_cap_(buf_cap) {
     buf_.reserve(buf_cap_);
-    fd_ = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+    fd_ = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
     if (fd_ < 0) {
-      throw std::runtime_error("open output file failed: " +
-                               std::string(std::strerror(errno)));
+      throw std::system_error(errno, std::generic_category(), "open " + path);
     }
 
     // Write the 24-byte FileHeader if this is a newly created file
@@ -52,6 +51,9 @@ public:
       flush();
     }
   }
+
+  BufferedFileWriter(const BufferedFileWriter &) = delete;
+  BufferedFileWriter &operator=(const BufferedFileWriter &) = delete;
 
   ~BufferedFileWriter() {
     flush();
@@ -86,8 +88,7 @@ private:
       if (n < 0) {
         if (errno == EINTR)
           continue;
-        throw std::runtime_error("write failed: " +
-                                 std::string(std::strerror(errno)));
+        throw std::system_error(errno, std::generic_category(), "write");
       }
       written += static_cast<size_t>(n);
     }
@@ -98,73 +99,149 @@ private:
   std::vector<std::byte> buf_;
 };
 
-// Single shared memory consumer channel with 1-record lookahead for k-way merge
-struct Channel {
-  std::string name;
-  ShmRegion region;
-  RingBufferConsumer consumer;
-  bool has_pending{false};
-  RecordView pending{};
+// One attached ring plus a 1-record lookahead for the k-way merge.
+struct Source {
+  Channel channel;
+  Record pending{};
   uint64_t pending_wall_ns{0};
-
-  Channel(std::string n, ShmRegion &&r)
-      : name(std::move(n)), region(std::move(r)),
-        consumer(region.make_consumer()) {}
+  bool has_pending{false};
 
   bool peek() noexcept {
-    if (has_pending)
-      return true;
-    if (consumer.try_read(pending)) {
-      pending_wall_ns = tsc_to_wall_ns(pending.header->tsc, *region.header());
+    if (!has_pending && channel.try_read(pending)) {
+      pending_wall_ns = channel.to_wall_ns(pending.tsc());
       has_pending = true;
-      return true;
     }
-    return false;
+    return has_pending;
   }
 
-  void consume_pending() noexcept {
-    consumer.consume();
+  void pop() noexcept {
+    channel.consume();
     has_pending = false;
-  }
-
-  bool is_producer_dead() noexcept {
-    const pid_t pid = static_cast<pid_t>(region.header()->producer_pid);
-    return (pid > 0) && (::kill(pid, 0) == -1 && errno == ESRCH);
   }
 };
 
-void scan_dev_shm(const std::string &prefix,
-                  std::vector<std::unique_ptr<Channel>> &channels,
-                  std::unordered_set<std::string> &attached) {
-#if defined(__linux__)
-  std::error_code ec;
-  for (const auto &entry : fs::directory_iterator("/dev/shm", ec)) {
-    if (!entry.is_regular_file(ec))
-      continue;
-    const std::string fname = entry.path().filename().string();
-    if (!fname.starts_with(prefix))
-      continue;
+// Drains every attached ring into one .flog file in approximate wall-clock order.
+class Merger {
+public:
+  explicit Merger(BufferedFileWriter &out) : out_(out) {}
 
-    const std::string shm_name = "/" + fname;
-    if (attached.contains(shm_name))
-      continue;
+  [[nodiscard]] uint64_t records_written() const noexcept { return written_; }
 
+  void attach(const std::string &name, bool report_failure) {
+    if (attached_.contains(name)) {
+      return;
+    }
     try {
-      auto region = ShmRegion::open_existing(shm_name);
-      channels.push_back(
-          std::make_unique<Channel>(shm_name, std::move(region)));
-      attached.insert(shm_name);
-      std::cerr << "[flatlogd] attached: " << shm_name << "\n";
-    } catch (const std::exception &) {
-      // Producer may have just created the file before finishing header init; retry on next scan
+      sources_.push_back(Source{.channel = Channel::open(name)});
+      attached_.insert(name);
+      std::cerr << "[flatlogd] attached: " << name << "\n";
+    } catch (const std::exception &e) {
+      // During discovery a producer may not have published its header yet; retry next scan.
+      if (report_failure) {
+        std::cerr << "[flatlogd] failed to open " << name << ": " << e.what() << "\n";
+      }
     }
   }
+
+  void scan(const std::string &prefix) {
+#if defined(__linux__)
+    std::error_code ec;
+    for (const auto &entry : fs::directory_iterator("/dev/shm", ec)) {
+      const std::string fname = entry.path().filename().string();
+      if (fname.starts_with(prefix) && entry.is_regular_file(ec)) {
+        attach("/" + fname, /*report_failure=*/false);
+      }
+    }
 #else
-  (void)prefix;
-  (void)channels;
-  (void)attached;
+    (void)prefix;
 #endif
-}
+  }
+
+  // Write the ready record with the smallest timestamp. false if no ring has one.
+  bool merge_one() {
+    Source *best = nullptr;
+    for (auto &s : sources_) {
+      if (s.peek() && (!best || s.pending_wall_ns < best->pending_wall_ns)) {
+        best = &s;
+      }
+    }
+    if (!best) {
+      return false;
+    }
+    const auto payload = best->pending.payload();
+    write(*best, best->pending_wall_ns, best->pending.type_id(), payload.data(),
+          payload.size());
+    best->pop();
+    return true;
+  }
+
+  // dropped_count shares a cache line with write_bytes, which the producer writes on every
+  // commit, so this runs on a timer rather than per merged record.
+  void report_drops() {
+    for (auto &s : sources_) {
+      report_drops(s);
+    }
+  }
+
+  // Detach rings that are corrupted, or whose producer is gone and that are fully drained.
+  void reap() {
+    std::erase_if(sources_, [&](Source &s) {
+      if (s.channel.corrupted()) {
+        std::cerr << "[flatlogd] ring corrupted, detaching: " << s.channel.name() << "\n";
+      } else if (s.channel.producer_alive() || s.peek()) {
+        // Order matters: once producer_alive() is false no commit can follow, so the
+        // empty peek() after it proves the ring is drained.
+        return false;
+      } else {
+        std::cerr << "[flatlogd] producer gone, ring drained: " << s.channel.name() << "\n";
+      }
+      report_drops(s);
+      s.channel.unlink();
+      attached_.erase(s.channel.name());
+      return true;
+    });
+  }
+
+  // Shutdown: write everything still buffered in every ring, one ring at a time.
+  void drain_all() {
+    for (auto &s : sources_) {
+      while (s.peek()) {
+        const auto payload = s.pending.payload();
+        write(s, s.pending_wall_ns, s.pending.type_id(), payload.data(), payload.size());
+        s.pop();
+      }
+    }
+    report_drops();
+  }
+
+private:
+  void report_drops(Source &s) {
+    const uint64_t n = s.channel.take_new_drops();
+    if (n != 0) {
+      write(s, wall_time_ns(), kTypeDropped, &n, sizeof(n));
+    }
+  }
+
+  void write(const Source &s, uint64_t wall_ns, uint16_t type_id, const void *payload,
+             size_t len) {
+    DiskRecordHeader dh{};
+    dh.wall_ns = wall_ns;
+    dh.pid = s.channel.producer_pid();
+    dh.payload_len = static_cast<uint32_t>(len);
+    dh.tid = s.channel.producer_tid();
+    dh.type_id = type_id;
+    out_.append(&dh, sizeof(dh));
+    if (len != 0) {
+      out_.append(payload, len);
+    }
+    ++written_;
+  }
+
+  BufferedFileWriter &out_;
+  std::vector<Source> sources_;
+  std::unordered_set<std::string> attached_;
+  uint64_t written_{0};
+};
 
 } // namespace
 
@@ -174,7 +251,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> explicit_shms;
 
   for (int i = 1; i < argc; ++i) {
-    std::string arg = argv[i];
+    const std::string arg = argv[i];
     if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
       out_path = argv[++i];
     } else if ((arg == "-p" || arg == "--prefix") && i + 1 < argc) {
@@ -191,116 +268,53 @@ int main(int argc, char **argv) {
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
 
-  BufferedFileWriter writer(out_path);
-  std::vector<std::unique_ptr<Channel>> channels;
-  std::unordered_set<std::string> attached;
+  try {
+    BufferedFileWriter out(out_path);
+    Merger merger(out);
 
-  // Explicitly specified shared memory names (useful on macOS or targeted debugging)
-  for (const auto &name : explicit_shms) {
-    try {
-      auto region = ShmRegion::open_existing(name);
-      channels.push_back(std::make_unique<Channel>(name, std::move(region)));
-      attached.insert(name);
-      std::cerr << "[flatlogd] attached (explicit): " << name << "\n";
-    } catch (const std::exception &e) {
-      std::cerr << "[flatlogd] failed to open " << name << ": " << e.what()
-                << "\n";
+    // Explicitly named rings (useful on macOS, which has no /dev/shm to scan)
+    for (const auto &name : explicit_shms) {
+      merger.attach(name, /*report_failure=*/true);
     }
+
+    std::cerr << "[flatlogd] started. output=" << out_path << " prefix=" << prefix
+              << "\n";
+
+    constexpr auto kTick = std::chrono::milliseconds(200);
+    auto last_tick = std::chrono::steady_clock::now() - kTick;
+    uint32_t idle_spins = 0;
+
+    while (!g_stop.load(std::memory_order_relaxed)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_tick >= kTick) {
+        merger.scan(prefix);
+        merger.report_drops();
+        last_tick = now;
+      }
+
+      if (merger.merge_one()) {
+        idle_spins = 0;
+        continue;
+      }
+
+      // Idle: flush, then detach finished rings.
+      out.flush();
+      merger.reap();
+
+      // Adaptive backoff: brief spin for low latency, then sleep to yield CPU
+      if (++idle_spins < 1000) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    }
+
+    merger.drain_all();
+    out.flush();
+    std::cerr << "[flatlogd] stopped. total_records=" << merger.records_written() << "\n";
+  } catch (const std::exception &e) {
+    std::cerr << "[flatlogd] fatal: " << e.what() << "\n";
+    return 1;
   }
-
-  auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-  uint64_t total_records = 0;
-  uint32_t idle_spins = 0;
-
-  std::cerr << "[flatlogd] started. output=" << out_path << " prefix=" << prefix
-            << "\n";
-
-  while (!g_stop.load(std::memory_order_relaxed)) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last_scan >= std::chrono::milliseconds(200)) {
-      scan_dev_shm(prefix, channels, attached);
-      last_scan = now;
-    }
-
-    // 1. K-way merge: pick the ready channel with the smallest wall_ns timestamp
-    Channel *best = nullptr;
-    for (auto &ch : channels) {
-      if (ch->peek()) {
-        if (!best || ch->pending_wall_ns < best->pending_wall_ns) {
-          best = ch.get();
-        }
-      }
-    }
-
-    if (best) {
-      const auto *sh = best->region.header();
-      DiskRecordHeader dh{};
-      dh.wall_ns = best->pending_wall_ns;
-      dh.pid = sh->producer_pid;
-      dh.payload_len = best->pending.header->payload_len;
-      dh.tid = sh->producer_tid;
-      dh.type_id = best->pending.header->type_id;
-      dh.flags = best->pending.header->flags;
-
-      writer.append(&dh, sizeof(dh));
-      if (dh.payload_len > 0) {
-        writer.append(best->pending.payload, dh.payload_len);
-      }
-
-      best->consume_pending();
-      ++total_records;
-      idle_spins = 0;
-      continue;
-    }
-
-    // 2. Idle path: flush buffered writes, then reap dead producers
-    writer.flush();
-
-    for (auto it = channels.begin(); it != channels.end();) {
-      auto &ch = *it;
-      if (!ch->peek() && ch->is_producer_dead()) {
-        // Double-check to avoid missing records written in the final microsecond before exit
-        if (!ch->peek()) {
-          std::cerr << "[flatlogd] producer dead, draining & unlinking: "
-                    << ch->name << "\n";
-          ch->region.unlink();
-          attached.erase(ch->name);
-          it = channels.erase(it);
-          continue;
-        }
-      }
-      ++it;
-    }
-
-    // 3. Adaptive backoff: brief spin for low latency, then sleep to yield CPU
-    if (++idle_spins < 1000) {
-      std::this_thread::yield();
-    } else {
-      std::this_thread::sleep_for(std::chrono::microseconds(50));
-    }
-  }
-
-  // Graceful shutdown: drain all remaining records from active channels before exiting
-  for (auto &ch : channels) {
-    while (ch->peek()) {
-      const auto *sh = ch->region.header();
-      DiskRecordHeader dh{};
-      dh.wall_ns = ch->pending_wall_ns;
-      dh.pid = sh->producer_pid;
-      dh.payload_len = ch->pending.header->payload_len;
-      dh.tid = sh->producer_tid;
-      dh.type_id = ch->pending.header->type_id;
-      dh.flags = ch->pending.header->flags;
-
-      writer.append(&dh, sizeof(dh));
-      if (dh.payload_len > 0) {
-        writer.append(ch->pending.payload, dh.payload_len);
-      }
-      ch->consume_pending();
-      ++total_records;
-    }
-  }
-  writer.flush();
-  std::cerr << "[flatlogd] stopped. total_records=" << total_records << "\n";
   return 0;
 }

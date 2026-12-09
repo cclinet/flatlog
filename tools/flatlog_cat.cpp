@@ -8,7 +8,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <vector>
 
 using namespace flatlog;
 
@@ -19,6 +18,13 @@ std::atomic<bool> g_stop{false};
 void handle_signal(int) noexcept {
   g_stop.store(true, std::memory_order_relaxed);
 }
+
+struct DecodeStats {
+  uint64_t total_records{0};
+  uint64_t emitted_records{0};
+  uint64_t total_payload_bytes{0};
+  bool truncated_tail{false};
+};
 
 void print_usage(std::ostream &os) {
   os << "Usage: flatlog_cat <input.flog> [options]\n"
@@ -34,72 +40,15 @@ void print_usage(std::ostream &os) {
      << "  -h, --help                 Show this help message\n";
 }
 
-DecodeStats follow_file(const std::string &path, std::ostream &os,
-                        const FlogDecoder &decoder, const DecodeOptions &opts) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs) {
-    throw std::runtime_error("failed to open input file: " + path);
-  }
-
-  (void)FlogDecoder::read_file_header(ifs);
-  std::streamoff offset = static_cast<std::streamoff>(sizeof(FileHeader));
-
-  DecodeStats stats{};
-  std::vector<std::byte> payload;
-
-  while (!g_stop.load(std::memory_order_relaxed)) {
-    ifs.clear();
-    ifs.seekg(offset, std::ios::beg);
-
-    DiskRecordHeader hdr{};
-    ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-    if (ifs.gcount() < static_cast<std::streamsize>(sizeof(hdr))) {
-      os.flush();
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      continue;
-    }
-
-    payload.resize(hdr.payload_len);
-    if (hdr.payload_len > 0) {
-      ifs.read(reinterpret_cast<char *>(payload.data()),
-               static_cast<std::streamsize>(hdr.payload_len));
-      if (ifs.gcount() < static_cast<std::streamsize>(hdr.payload_len)) {
-        os.flush();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        continue;
-      }
-    }
-
-    offset += static_cast<std::streamoff>(sizeof(hdr) + hdr.payload_len);
-    ++stats.total_records;
-    stats.total_payload_bytes += hdr.payload_len;
-
-    if (opts.filter_type >= 0 &&
-        hdr.type_id != static_cast<uint16_t>(opts.filter_type)) {
-      continue;
-    }
-    if (opts.filter_pid >= 0 &&
-        hdr.pid != static_cast<uint32_t>(opts.filter_pid)) {
-      continue;
-    }
-
-    decoder.emit_record(os, hdr, payload, opts);
-    ++stats.emitted_records;
-
-    if (opts.limit > 0 && stats.emitted_records >= opts.limit) {
-      break;
-    }
-  }
-  os.flush();
-  return stats;
-}
-
 } // namespace
 
 int main(int argc, char **argv) {
   std::string input_path;
   std::string output_path;
-  DecodeOptions opts{};
+  OutputFormat format = OutputFormat::Text;
+  FilterOptions filter{};
+  uint64_t limit = 0;
+  bool utc = false;
   bool follow = false;
   bool show_stats = false;
 
@@ -113,21 +62,21 @@ int main(int argc, char **argv) {
     } else if (arg == "--format" && i + 1 < argc) {
       const std::string fmt = argv[++i];
       if (fmt == "text") {
-        opts.format = OutputFormat::Text;
+        format = OutputFormat::Text;
       } else if (fmt == "jsonl") {
-        opts.format = OutputFormat::JsonLines;
+        format = OutputFormat::JsonLines;
       } else {
         std::cerr << "Unknown format: " << fmt << " (expected text or jsonl)\n";
         return 1;
       }
     } else if (arg == "--type" && i + 1 < argc) {
-      opts.filter_type = std::stoll(argv[++i]);
+      filter.type_id = static_cast<uint16_t>(std::stoul(argv[++i]));
     } else if (arg == "--pid" && i + 1 < argc) {
-      opts.filter_pid = std::stoll(argv[++i]);
+      filter.pid = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if ((arg == "-n" || arg == "--limit") && i + 1 < argc) {
-      opts.limit = std::stoull(argv[++i]);
+      limit = std::stoull(argv[++i]);
     } else if (arg == "--utc") {
-      opts.utc = true;
+      utc = true;
     } else if (arg == "-f" || arg == "--follow") {
       follow = true;
     } else if (arg == "--stats") {
@@ -161,10 +110,37 @@ int main(int argc, char **argv) {
       out = &ofs;
     }
 
-    FlogDecoder decoder;
-    const DecodeStats stats =
-        follow ? follow_file(input_path, *out, decoder, opts)
-               : decoder.decode_file(input_path, *out, opts);
+    FlogReader reader(input_path);
+    Formatter formatter;
+    DecodeStats stats{};
+    DiskRecord rec{};
+
+    while (!g_stop.load(std::memory_order_relaxed)) {
+      if (!reader.next(rec)) {
+        if (!follow) {
+          stats.truncated_tail = reader.truncated_tail();
+          break;
+        }
+        out->flush();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+
+      ++stats.total_records;
+      stats.total_payload_bytes += rec.header.payload_len;
+
+      if (!filter.matches(rec.header)) {
+        continue;
+      }
+
+      formatter.emit(*out, rec, format, utc);
+      ++stats.emitted_records;
+
+      if (limit > 0 && stats.emitted_records >= limit) {
+        break;
+      }
+    }
+    out->flush();
 
     if (stats.truncated_tail) {
       std::cerr << "[flatlog_cat] warning: truncated record at EOF (ignored)\n";

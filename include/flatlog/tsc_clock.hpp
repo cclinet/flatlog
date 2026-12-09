@@ -87,6 +87,12 @@ calibrate_tsc(uint32_t sample_ms = 20) noexcept {
   };
 }
 
+// Process-wide cached TSC calibration (runs the 20 ms window once per process)
+[[nodiscard]] inline const TscCalibration &cached_tsc_calibration() noexcept {
+  static const TscCalibration kCal = calibrate_tsc();
+  return kCal;
+}
+
 // Cold-path helper: convert a record's RDTSC tick count to wall-clock nanoseconds
 [[nodiscard]] inline uint64_t tsc_to_wall_ns(uint64_t tsc,
                                              const ShmHeader &hdr) noexcept {

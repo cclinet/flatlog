@@ -2,16 +2,18 @@
 
 #include "flatlog/protocol.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <functional>
-#include <iomanip>
+#include <istream>
+#include <optional>
 #include <ostream>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,19 +27,24 @@ enum class OutputFormat {
   JsonLines,
 };
 
-struct DecodeOptions {
-  OutputFormat format{OutputFormat::Text};
-  bool utc{false};
-  int64_t filter_type{-1}; // < 0 means no filter
-  int64_t filter_pid{-1};  // < 0 means no filter
-  uint64_t limit{0};       // 0 means unlimited
+struct DiskRecord {
+  DiskRecordHeader header{};
+  std::vector<std::byte> payload;
 };
 
-struct DecodeStats {
-  uint64_t total_records{0};
-  uint64_t emitted_records{0};
-  uint64_t total_payload_bytes{0};
-  bool truncated_tail{false};
+struct FilterOptions {
+  std::optional<uint16_t> type_id{};
+  std::optional<uint32_t> pid{};
+
+  [[nodiscard]] bool matches(const DiskRecordHeader &hdr) const noexcept {
+    if (type_id && hdr.type_id != *type_id) {
+      return false;
+    }
+    if (pid && hdr.pid != *pid) {
+      return false;
+    }
+    return true;
+  }
 };
 
 // Format nanosecond wall-clock timestamp as "YYYY-MM-DD HH:MM:SS.nnnnnnnnn"
@@ -119,129 +126,162 @@ inline std::string json_escape(std::string_view s) {
   return out;
 }
 
-// Extensible binary .flog log decoder
-class FlogDecoder {
+// Streaming reader for .flog binary files (supports both offline iteration and live follow).
+class FlogReader {
+public:
+  explicit FlogReader(std::istream &is) : is_(&is) { read_and_validate_header(); }
+
+  explicit FlogReader(const std::string &path)
+      : owned_ifs_(path, std::ios::binary), is_(&owned_ifs_) {
+    if (!owned_ifs_) {
+      throw std::runtime_error("failed to open input file: " + path);
+    }
+    read_and_validate_header();
+  }
+
+  // is_ may point at owned_ifs_, so the reader is pinned in place.
+  FlogReader(const FlogReader &) = delete;
+  FlogReader &operator=(const FlogReader &) = delete;
+  FlogReader(FlogReader &&) = delete;
+  FlogReader &operator=(FlogReader &&) = delete;
+
+  [[nodiscard]] const FileHeader &file_header() const noexcept { return fh_; }
+  [[nodiscard]] bool truncated_tail() const noexcept { return truncated_tail_; }
+
+  // Read the next complete record. Returns false at EOF or on a truncated trailing record.
+  // Calling next() again later (follow mode) resumes at the end of the last complete record.
+  [[nodiscard]] bool next(DiskRecord &out) {
+    // Sequential reads stay in the stream buffer; seek only to rewind after a short read,
+    // since seekg() discards the buffer and costs one read() syscall per record.
+    if (resync_) {
+      is_->clear();
+      is_->seekg(offset_, std::ios::beg);
+      resync_ = false;
+    }
+
+    DiskRecordHeader hdr{};
+    is_->read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    const auto got_hdr = is_->gcount();
+    if (got_hdr != static_cast<std::streamsize>(sizeof(hdr))) {
+      return stop(/*truncated=*/got_hdr != 0);
+    }
+
+    // Read in bounded chunks so a corrupt payload_len at the tail cannot force a
+    // multi-GiB allocation before the short read is noticed.
+    constexpr size_t kChunk = 64 * 1024;
+    out.payload.clear();
+    for (size_t got = 0; got < hdr.payload_len;) {
+      const size_t n = std::min<size_t>(hdr.payload_len - got, kChunk);
+      out.payload.resize(got + n);
+      is_->read(reinterpret_cast<char *>(out.payload.data() + got),
+                static_cast<std::streamsize>(n));
+      if (is_->gcount() != static_cast<std::streamsize>(n)) {
+        return stop(/*truncated=*/true);
+      }
+      got += n;
+    }
+
+    out.header = hdr;
+    offset_ += static_cast<std::streamoff>(sizeof(hdr) + hdr.payload_len);
+    truncated_tail_ = false;
+    return true;
+  }
+
+private:
+  bool stop(bool truncated) noexcept {
+    truncated_tail_ = truncated;
+    resync_ = true;
+    return false;
+  }
+
+  void read_and_validate_header() {
+    is_->read(reinterpret_cast<char *>(&fh_), sizeof(fh_));
+    if (is_->gcount() != static_cast<std::streamsize>(sizeof(fh_))) {
+      throw std::runtime_error("file too small to contain FileHeader");
+    }
+    if (fh_.magic != kFileMagic) {
+      throw std::runtime_error("invalid .flog file magic");
+    }
+    if (fh_.version != kProtocolVersion) {
+      throw std::runtime_error("unsupported .flog protocol version: " +
+                               std::to_string(fh_.version));
+    }
+    offset_ = static_cast<std::streamoff>(sizeof(fh_));
+  }
+
+  std::ifstream owned_ifs_;
+  std::istream *is_{nullptr};
+  FileHeader fh_{};
+  std::streamoff offset_{0};
+  bool truncated_tail_{false};
+  bool resync_{false};
+};
+
+// Extensible formatter for DiskRecord (supports typed LogEvent callbacks, text, JSONL, and system events).
+class Formatter {
 public:
   using PayloadFormatter =
       std::function<std::string(std::span<const std::byte>)>;
 
-  // Register a custom payload formatter for a user-defined type_id
-  void register_formatter(uint16_t type_id, PayloadFormatter fn) {
+  // Register a typed formatter for a LogEvent (auto-deduces type_id, validates size, and copies via memcpy).
+  template <LogEvent T, typename Fn> void on(Fn &&fn) {
+    on_raw(EventTraits<T>::type_id(),
+           [f = std::forward<Fn>(fn)](
+               std::span<const std::byte> data) -> std::string {
+             if (data.size() != sizeof(T)) {
+               return "<corrupt payload size: expected " +
+                      std::to_string(sizeof(T)) + ", got " +
+                      std::to_string(data.size()) + ">";
+             }
+             T ev{};
+             std::memcpy(&ev, data.data(), sizeof(T));
+             return f(ev);
+           });
+  }
+
+  // Register a raw byte-span formatter for an arbitrary type_id.
+  void on_raw(uint16_t type_id, PayloadFormatter fn) {
     formatters_[type_id] = std::move(fn);
   }
 
-  // Format a single record's payload
-  [[nodiscard]] std::string
-  format_payload(const DiskRecordHeader &hdr,
-                 std::span<const std::byte> payload) const {
+  [[nodiscard]] std::string format_payload(const DiskRecord &rec) const {
+    const auto &hdr = rec.header;
+    const std::span<const std::byte> payload = rec.payload;
+
     if (auto it = formatters_.find(hdr.type_id); it != formatters_.end()) {
       return it->second(payload);
     }
-    const bool is_text = (hdr.type_id == kTypeRawText) ||
-                         ((hdr.flags & record_flags::kIsText) != 0);
-    if (is_text) {
+    if (hdr.type_id == kTypeRawText) {
       return std::string(reinterpret_cast<const char *>(payload.data()),
                          payload.size());
+    }
+    if (hdr.type_id == kTypeDropped) {
+      if (payload.size() == sizeof(uint64_t)) {
+        uint64_t delta = 0;
+        std::memcpy(&delta, payload.data(), sizeof(delta));
+        return "[DROPPED] count=" + std::to_string(delta);
+      }
+      return "[DROPPED] <corrupt payload>";
     }
     return "0x" + to_hex(payload);
   }
 
-  // Emit a single decoded record to an output stream (text or JSONL)
-  void emit_record(std::ostream &os, const DiskRecordHeader &hdr,
-                   std::span<const std::byte> payload,
-                   const DecodeOptions &opts) const {
-    const std::string ts = format_wall_ns(hdr.wall_ns, opts.utc);
-    const std::string body = format_payload(hdr, payload);
+  void emit(std::ostream &os, const DiskRecord &rec,
+            OutputFormat format = OutputFormat::Text, bool utc = false) const {
+    const auto &hdr = rec.header;
+    const std::string ts = format_wall_ns(hdr.wall_ns, utc);
+    const std::string body = format_payload(rec);
 
-    if (opts.format == OutputFormat::JsonLines) {
+    if (format == OutputFormat::JsonLines) {
       os << "{\"ts\":\"" << ts << "\",\"wall_ns\":" << hdr.wall_ns
          << ",\"pid\":" << hdr.pid << ",\"tid\":" << hdr.tid
-         << ",\"type_id\":" << hdr.type_id << ",\"flags\":" << hdr.flags
-         << ",\"len\":" << hdr.payload_len << ",\"payload\":\""
-         << json_escape(body) << "\"}\n";
+         << ",\"type_id\":" << hdr.type_id << ",\"len\":" << hdr.payload_len
+         << ",\"payload\":\"" << json_escape(body) << "\"}\n";
     } else {
       os << "[" << ts << "] pid=" << hdr.pid << " tid=" << hdr.tid
          << " type=" << hdr.type_id << " len=" << hdr.payload_len << " " << body
          << "\n";
     }
-  }
-
-  // Read and validate the .flog FileHeader
-  static FileHeader read_file_header(std::istream &is) {
-    FileHeader fh{};
-    is.read(reinterpret_cast<char *>(&fh), sizeof(fh));
-    if (is.gcount() != static_cast<std::streamsize>(sizeof(fh))) {
-      throw std::runtime_error("file too small to contain FileHeader");
-    }
-    if (fh.magic != kFileMagic) {
-      throw std::runtime_error("invalid .flog file magic");
-    }
-    if (fh.version != kProtocolVersion) {
-      throw std::runtime_error("unsupported .flog protocol version: " +
-                               std::to_string(fh.version));
-    }
-    return fh;
-  }
-
-  // Stream-decode an entire input stream
-  DecodeStats decode_stream(std::istream &is, std::ostream &os,
-                            const DecodeOptions &opts = {}) const {
-    (void)read_file_header(is);
-
-    DecodeStats stats{};
-    std::vector<std::byte> payload;
-
-    while (true) {
-      DiskRecordHeader hdr{};
-      is.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-      const auto got_hdr = is.gcount();
-      if (got_hdr == 0) {
-        break; // Clean EOF
-      }
-      if (got_hdr != static_cast<std::streamsize>(sizeof(hdr))) {
-        stats.truncated_tail = true;
-        break;
-      }
-
-      payload.resize(hdr.payload_len);
-      if (hdr.payload_len > 0) {
-        is.read(reinterpret_cast<char *>(payload.data()),
-                static_cast<std::streamsize>(hdr.payload_len));
-        if (is.gcount() != static_cast<std::streamsize>(hdr.payload_len)) {
-          stats.truncated_tail = true;
-          break;
-        }
-      }
-
-      ++stats.total_records;
-      stats.total_payload_bytes += hdr.payload_len;
-
-      if (opts.filter_type >= 0 &&
-          hdr.type_id != static_cast<uint16_t>(opts.filter_type)) {
-        continue;
-      }
-      if (opts.filter_pid >= 0 &&
-          hdr.pid != static_cast<uint32_t>(opts.filter_pid)) {
-        continue;
-      }
-
-      emit_record(os, hdr, payload, opts);
-      ++stats.emitted_records;
-
-      if (opts.limit > 0 && stats.emitted_records >= opts.limit) {
-        break;
-      }
-    }
-    return stats;
-  }
-
-  DecodeStats decode_file(const std::string &path, std::ostream &os,
-                          const DecodeOptions &opts = {}) const {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-      throw std::runtime_error("failed to open input file: " + path);
-    }
-    return decode_stream(ifs, os, opts);
   }
 
 private:
